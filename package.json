@@ -1,6 +1,6 @@
 {
   "name": "contractcheck",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Compare OpenAPI 3.0 specifications and flag changes that break existing API clients.",
   "type": "module",
   "main": "dist/index.js",
