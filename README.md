@@ -11,17 +11,17 @@ ContractCheck compares two OpenAPI 3.0 specifications (YAML or JSON) and flags c
 
 ### From a GitHub Release tarball (`.tgz`)
 
-Download `contractcheck-0.1.0.tgz` from Releases and install it locally or globally:
+Download [`contractcheck-0.1.1.tgz`](https://github.com/Darshan-J-07/contractcheck/releases/download/v0.1.1/contractcheck-0.1.1.tgz) from Releases and install it locally or globally:
 
 ```bash
-npm install -g ./contractcheck-0.1.0.tgz
+npm install -g ./contractcheck-0.1.1.tgz
 contractcheck --help
 ```
 
 Or install into a project without global installation:
 
 ```bash
-npm install --no-save ./contractcheck-0.1.0.tgz
+npm install --no-save ./contractcheck-0.1.1.tgz
 npx contractcheck --help
 ```
 
