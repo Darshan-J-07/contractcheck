@@ -1,0 +1,90 @@
+name: ContractCheck
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  contractcheck:
+    name: OpenAPI Compatibility Check
+    runs-on: ubuntu-latest
+    env:
+      OPENAPI_SPEC_PATH: ${{ vars.CONTRACTCHECK_SPEC_PATH || 'examples/base.yaml' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies and build CLI
+        run: |
+          npm ci
+          npm run build
+
+      - name: Compare baseline and candidate OpenAPI specs
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          # Ensure both exact PR commits are available in local git history
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "${BASE_SHA}"
+          fi
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/head" || \
+              git fetch --no-tags --depth=1 origin "${HEAD_SHA}"
+          fi
+
+          SPEC_NAME="$(basename "${OPENAPI_SPEC_PATH}")"
+          BASE_FILE="${RUNNER_TEMP}/base-${SPEC_NAME}"
+          HEAD_FILE="${RUNNER_TEMP}/head-${SPEC_NAME}"
+          SUMMARY_FILE="${RUNNER_TEMP}/contractcheck-summary.md"
+
+          MISSING_REPORT=""
+          if ! git cat-file -e "${BASE_SHA}:${OPENAPI_SPEC_PATH}" 2>/dev/null; then
+            MSG="Missing baseline OpenAPI spec at commit \`${BASE_SHA}\` and path \`${OPENAPI_SPEC_PATH}\`."
+            echo "Error: ${MSG}" >&2
+            MISSING_REPORT="${MISSING_REPORT}- ${MSG}"$'\n'
+          fi
+
+          if ! git cat-file -e "${HEAD_SHA}:${OPENAPI_SPEC_PATH}" 2>/dev/null; then
+            MSG="Missing candidate OpenAPI spec at commit \`${HEAD_SHA}\` and path \`${OPENAPI_SPEC_PATH}\`."
+            echo "Error: ${MSG}" >&2
+            MISSING_REPORT="${MISSING_REPORT}- ${MSG}"$'\n'
+          fi
+
+          if [ -n "${MISSING_REPORT}" ]; then
+            {
+              echo "## ContractCheck: INCOMPLETE"
+              echo ""
+              printf "%s" "${MISSING_REPORT}"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 2
+          fi
+
+          git show "${BASE_SHA}:${OPENAPI_SPEC_PATH}" > "${BASE_FILE}"
+          git show "${HEAD_SHA}:${OPENAPI_SPEC_PATH}" > "${HEAD_FILE}"
+
+          set +e
+          node dist/cli.js compare \
+            --base "${BASE_FILE}" \
+            --head "${HEAD_FILE}" \
+            --format text > "${SUMMARY_FILE}"
+          CLI_EXIT=$?
+          set -e
+
+          cat "${SUMMARY_FILE}"
+          cat "${SUMMARY_FILE}" >> "${GITHUB_STEP_SUMMARY}"
+          exit "${CLI_EXIT}"

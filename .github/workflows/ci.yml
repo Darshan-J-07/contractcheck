@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, Node ${{ matrix.node-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: ["20", "22", "24"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+  package-smoke:
+    name: Package Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install and build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Pack and smoke-test installed binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm pack --dry-run
+          TARBALL_DIR="${RUNNER_TEMP}/tarball"
+          INSTALL_DIR="${RUNNER_TEMP}/install-smoke"
+          mkdir -p "${TARBALL_DIR}" "${INSTALL_DIR}"
+          TARBALL_NAME="$(npm pack --pack-destination "${TARBALL_DIR}" | tail -n 1 | tr -d '\r')"
+
+          cd "${INSTALL_DIR}"
+          npm init -y >/dev/null
+          npm install --no-save "${TARBALL_DIR}/${TARBALL_NAME}"
+
+          BIN_PATH="${INSTALL_DIR}/node_modules/.bin/contractcheck"
+          "${BIN_PATH}" compare --base "${GITHUB_WORKSPACE}/examples/base.yaml" --head "${GITHUB_WORKSPACE}/examples/safe.yaml" --format json
+
+          set +e
+          "${BIN_PATH}" compare --base "${GITHUB_WORKSPACE}/examples/base.yaml" --head "${GITHUB_WORKSPACE}/examples/breaking.yaml" --format text
+          RC=$?
+          set -e
+          if [ "${RC}" -ne 1 ]; then
+            echo "Expected exit code 1 for breaking demo, got ${RC}" >&2
+            exit 1
+          fi
