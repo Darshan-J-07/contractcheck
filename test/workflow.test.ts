@@ -38,12 +38,57 @@ test("GitHub Actions workflow enforces read-only permissions, no secrets, exact 
   assert.ok(workflow.on && "pull_request" in workflow.on);
   assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.equal(raw.includes("secrets."), false);
-  assert.match(raw, /github\.event\.pull_request\.base\.sha/);
-  assert.match(raw, /github\.event\.pull_request\.head\.sha/);
+  assert.match(raw, /fetch-depth: 2/);
+  assert.match(raw, /persist-credentials: false/);
+  assert.match(raw, /BASE_SHA="\$\(git rev-parse HEAD\^1\)"/);
+  assert.match(raw, /MERGE_SHA="\$\(git rev-parse HEAD\)"/);
+  assert.match(raw, /git show "\$\{MERGE_SHA\}:\$\{OPENAPI_SPEC_PATH\}"/);
   assert.match(raw, /GITHUB_STEP_SUMMARY/);
   assert.match(raw, /exit "\$\{CLI_EXIT\}"/);
   assert.match(raw, /Missing baseline OpenAPI spec at commit/);
   assert.match(raw, /Missing candidate OpenAPI spec at commit/);
+});
+
+test("a stale PR preserves operations added to the base branch in its merge snapshot", () => {
+  const tempRepo = mkdtempSync(join(tmpdir(), "contractcheck-merge-"));
+  try {
+    runGit(tempRepo, ["init", "-b", "main"]);
+    runGit(tempRepo, ["config", "user.name", "ContractCheck Test"]);
+    runGit(tempRepo, ["config", "user.email", "ci@example.invalid"]);
+
+    const specPath = join(tempRepo, "openapi.yaml");
+    const source = readFileSync(join(REPO_ROOT, "examples", "base.yaml"), "utf8");
+    writeFileSync(specPath, source);
+    runGit(tempRepo, ["add", "openapi.yaml"]);
+    runGit(tempRepo, ["commit", "-m", "Add baseline API spec"]);
+    runGit(tempRepo, ["branch", "pr"]);
+
+    writeFileSync(specPath, source.replace("paths:\n", [
+      "paths:", "  /health:", "    get:", "      responses:",
+      '        "204":', "          description: Healthy", "",
+    ].join("\n")));
+    runGit(tempRepo, ["commit", "-am", "Add health endpoint on main"]);
+    runGit(tempRepo, ["checkout", "pr"]);
+    writeFileSync(join(tempRepo, "notes.txt"), "Example pull request\n");
+    runGit(tempRepo, ["add", "notes.txt"]);
+    runGit(tempRepo, ["commit", "-m", "Add notes on the PR branch"]);
+    runGit(tempRepo, ["checkout", "main"]);
+    runGit(tempRepo, ["merge", "--no-ff", "--no-edit", "pr"]);
+
+    const baseline = join(tempRepo, "baseline.yaml");
+    const candidate = join(tempRepo, "candidate.yaml");
+    writeFileSync(baseline, runGit(tempRepo, ["show", "HEAD^1:openapi.yaml"]));
+
+    for (const [ref, expectedExit] of [["pr", 1], ["HEAD", 0]] as const) {
+      writeFileSync(candidate, runGit(tempRepo, ["show", `${ref}:openapi.yaml`]));
+      const result = spawnSync(process.execPath, [
+        CLI_ENTRY, "compare", "--base", baseline, "--head", candidate, "--format", "text",
+      ], { encoding: "utf8" });
+      assert.equal(result.status, expectedExit, `${ref}: ${result.stdout}\n${result.stderr}`);
+    }
+  } finally {
+    rmSync(tempRepo, { recursive: true, force: true });
+  }
 });
 
 test("local git base/head commit extraction reproduces PR workflow pass, fail, and missing-spec handling", () => {

@@ -10,6 +10,152 @@ info:
 ${body}`;
 }
 
+function compareJsonSpecs(base: object, head: object) {
+  const metadata = { openapi: "3.0.3", info: { title: "Test API", version: "1" } };
+  return compareSpecs(
+    { sourceLabel: "base.json", content: JSON.stringify({ ...metadata, ...base }) },
+    { sourceLabel: "head.json", content: JSON.stringify({ ...metadata, ...head }) },
+  );
+}
+
+function jsonContent(schema?: object) {
+  return { "application/json": schema === undefined ? {} : { schema } };
+}
+
+test("applies required properties only in their OpenAPI request or response direction", () => {
+  const makeSpec = (required: string[], idReadOnly: boolean, secretWriteOnly: boolean) => {
+    const schema = {
+      type: "object",
+      ...(required.length ? { required } : {}),
+      properties: {
+        id: { $ref: "#/components/schemas/Id" },
+        secret: { type: "string", writeOnly: secretWriteOnly },
+      },
+    };
+    return {
+      components: { schemas: { Id: { type: "string", readOnly: idReadOnly } } },
+      paths: { "/items": { post: {
+        requestBody: { content: jsonContent(schema) },
+        responses: { "200": { description: "OK", content: jsonContent(schema) } },
+      } } },
+    };
+  };
+
+  const safe = compareJsonSpecs(makeSpec(["secret"], true, true), makeSpec(["id", "secret"], true, true));
+  assert.equal(safe.status, "pass");
+  const droppedSecret = compareJsonSpecs(makeSpec(["secret"], true, true), makeSpec([], true, true));
+  assert.equal(droppedSecret.status, "pass");
+
+  const breaking = compareJsonSpecs(makeSpec(["id", "secret"], true, false), makeSpec(["id", "secret"], false, true));
+  assert.deepEqual(breaking.findings.map(({ rule, field }) => [rule, field]), [
+    ["REQUEST_FIELD_BECAME_REQUIRED", "$.id"],
+    ["RESPONSE_REQUIRED_FIELD_BECAME_OPTIONAL", "$.secret"],
+  ]);
+
+  const nestedSpec = (requestRequired: boolean, responseRequired: boolean) => {
+    const nested = (direction: "readOnly" | "writeOnly", required: boolean) => ({
+      type: "object", [direction]: true,
+      properties: { token: { type: "string" } },
+      ...(required ? { required: ["token"] } : {}),
+    });
+    return {
+      paths: { "/items": { post: {
+        requestBody: { content: jsonContent({
+          type: "object", properties: { generated: nested("readOnly", requestRequired) },
+        }) },
+        responses: { "200": { description: "OK", content: jsonContent({
+          type: "object", properties: { input: nested("writeOnly", responseRequired) },
+        }) } },
+      } } },
+    };
+  };
+  assert.equal(compareJsonSpecs(nestedSpec(false, true), nestedSpec(true, false)).status, "pass");
+});
+
+test("checks required fields when a matching JSON media type gains or loses its schema", () => {
+  const makeSpec = (request?: object, response?: object) => ({
+    paths: { "/items": { post: {
+      requestBody: { content: jsonContent(request) },
+      responses: { "200": { description: "OK", content: jsonContent(response) } },
+    } } },
+  });
+  const schema = { type: "object", properties: { id: { type: "string" } }, required: ["id"] };
+  const arraySchema = { type: "array", items: schema };
+  for (const [shape, field] of [[schema, "$.id"], [arraySchema, "$[*].id"]] as const) {
+    const observed = compareJsonSpecs(makeSpec(undefined, shape), makeSpec(shape));
+    assert.deepEqual(observed.findings.map(({ rule, field }) => [rule, field]), [
+      ["REQUEST_FIELD_BECAME_REQUIRED", field],
+      ["RESPONSE_REQUIRED_FIELD_REMOVED", field],
+    ]);
+  }
+  assert.equal(compareJsonSpecs(makeSpec(schema), makeSpec(undefined, schema)).status, "pass");
+});
+
+test("a required non-JSON body can gain a JSON alternative without requiring JSON", () => {
+  const xml = { "application/xml": { schema: { type: "object" } } };
+  const makeSpec = (required: boolean, content: object) => ({
+    paths: { "/items": { post: {
+      requestBody: { required, content },
+      responses: { "204": { description: "OK" } },
+    } } },
+  });
+  const mixed = makeSpec(true, { ...xml, ...jsonContent() });
+  assert.equal(compareJsonSpecs(makeSpec(true, xml), mixed).status, "pass");
+  assert.equal(compareJsonSpecs(makeSpec(false, xml), mixed).status, "breaking");
+});
+
+test("compares effective 2xx response schemas with explicit status codes taking precedence", () => {
+  const response = (required: boolean) => ({ description: "OK", content: jsonContent({
+    type: "object", properties: { id: { type: "string" } }, ...(required ? { required: ["id"] } : {}),
+  }) });
+  const makeSpec = (responses: object) => ({ paths: { "/items": { get: { responses } } } });
+
+  for (const [base, head] of [
+    [{ "2XX": response(true) }, { "2XX": response(true), "200": response(false) }],
+    [{ "2XX": response(true), "200": response(true) }, { "2XX": response(false), "201": response(true) }],
+  ] as const) {
+    const result = compareJsonSpecs(makeSpec(base), makeSpec(head));
+    assert.equal(result.status, "breaking");
+    assert.deepEqual(result.findings.filter((f) => f.statusCode !== "2XX").map((f) => f.statusCode), ["200"]);
+  }
+
+  const safe = compareJsonSpecs(
+    makeSpec({ "2XX": response(true), "200": response(false) }),
+    makeSpec({ "2XX": response(true), "200": response(false) }),
+  );
+  assert.equal(safe.status, "pass");
+});
+
+test("ignores Paths extensions and resolves percent-encoded local JSON Pointers", () => {
+  const makeSpec = (required: boolean, extension: unknown) => ({
+    components: { schemas: { Item: {
+      type: "object", properties: { id: { type: "string" } }, ...(required ? { required: ["id"] } : {}),
+    } } },
+    paths: {
+      "x-routing-configuration": extension,
+      "/items": { post: {
+        requestBody: { content: jsonContent({ $ref: "#%2Fcomponents%2Fschemas%2FItem" }) },
+        responses: { "204": { description: "OK" } },
+      } },
+    },
+  });
+  const result = compareJsonSpecs(makeSpec(false, { get: { responses: {} } }), makeSpec(true, ["public"]));
+  assert.equal(result.status, "breaking");
+  assert.deepEqual(result.diagnostics, []);
+  assert.deepEqual(result.findings.map(({ rule, path, field }) => [rule, path, field]), [
+    ["REQUEST_FIELD_BECAME_REQUIRED", "/items", "$.id"],
+  ]);
+});
+
+test("reports a missing required operation responses object as an incomplete comparison", () => {
+  const base = { paths: { "/items": { get: { responses: { "204": { description: "OK" } } } } } };
+  const result = compareJsonSpecs(base, { paths: { "/items": { get: { summary: "List items" } } } });
+  assert.equal(result.status, "incomplete");
+  assert.deepEqual(result.diagnostics.map(({ code, side, location }) => [code, side, location]), [
+    ["INVALID_SPEC", "head", "GET /items responses"],
+  ]);
+});
+
 test("identical YAML and cross-format JSON specs pass with zero findings", () => {
   const baseYaml = yamlSpec(`paths:
   /orders:

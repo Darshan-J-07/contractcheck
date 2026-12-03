@@ -16,7 +16,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 2
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -31,21 +32,12 @@ jobs:
 
       - name: Compare baseline and candidate OpenAPI specs
         shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
 
-          # Ensure both exact PR commits are available in local git history
-          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "${BASE_SHA}"
-          fi
-          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/head" || \
-              git fetch --no-tags --depth=1 origin "${HEAD_SHA}"
-          fi
+          # GitHub checks out a synthetic merge commit for pull_request events.
+          MERGE_SHA="$(git rev-parse HEAD)"
+          BASE_SHA="$(git rev-parse HEAD^1)"
 
           SPEC_NAME="$(basename "${OPENAPI_SPEC_PATH}")"
           BASE_FILE="${RUNNER_TEMP}/base-${SPEC_NAME}"
@@ -59,8 +51,8 @@ jobs:
             MISSING_REPORT="${MISSING_REPORT}- ${MSG}"$'\n'
           fi
 
-          if ! git cat-file -e "${HEAD_SHA}:${OPENAPI_SPEC_PATH}" 2>/dev/null; then
-            MSG="Missing candidate OpenAPI spec at commit \`${HEAD_SHA}\` and path \`${OPENAPI_SPEC_PATH}\`."
+          if ! git cat-file -e "${MERGE_SHA}:${OPENAPI_SPEC_PATH}" 2>/dev/null; then
+            MSG="Missing candidate OpenAPI spec at commit \`${MERGE_SHA}\` and path \`${OPENAPI_SPEC_PATH}\`."
             echo "Error: ${MSG}" >&2
             MISSING_REPORT="${MISSING_REPORT}- ${MSG}"$'\n'
           fi
@@ -75,7 +67,7 @@ jobs:
           fi
 
           git show "${BASE_SHA}:${OPENAPI_SPEC_PATH}" > "${BASE_FILE}"
-          git show "${HEAD_SHA}:${OPENAPI_SPEC_PATH}" > "${HEAD_FILE}"
+          git show "${MERGE_SHA}:${OPENAPI_SPEC_PATH}" > "${HEAD_FILE}"
 
           set +e
           node dist/cli.js compare \

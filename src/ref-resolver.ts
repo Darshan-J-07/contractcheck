@@ -20,21 +20,15 @@ export type RefResolution =
       diagnostic: Diagnostic;
     };
 
-function decodeJsonPointerToken(token: string): string {
-  let decoded = token;
-  try {
-    decoded = decodeURIComponent(token);
-  } catch {
-    // Preserve raw segment if not valid percent-encoding
-  }
-  return decoded.replace(/~1/g, "/").replace(/~0/g, "~");
-}
-
 function resolveJsonPointer(root: PlainObject, pointer: string): unknown {
-  const segments = pointer.slice(2).split("/").map(decodeJsonPointerToken);
+  const segments = pointer.slice(1).split("/");
   let current: unknown = root;
 
-  for (const segment of segments) {
+  for (const token of segments) {
+    if (/~(?![01])/.test(token)) {
+      return undefined;
+    }
+    const segment = token.replace(/~1/g, "/").replace(/~0/g, "~");
     if (isPlainObject(current)) {
       if (!Object.hasOwn(current, segment)) {
         return undefined;
@@ -78,7 +72,7 @@ export function resolveLocalRef(
   }
 
   let current: PlainObject = candidate;
-  let nextActiveRefs = new Set(context.activeRefs);
+  const nextActiveRefs = new Set(context.activeRefs);
 
   while (Object.hasOwn(current, "$ref")) {
     const rawRef = current.$ref;
@@ -111,7 +105,27 @@ export function resolveLocalRef(
       };
     }
 
-    if (!rawRef.startsWith("#/")) {
+    let pointer: string | undefined;
+    if (rawRef.startsWith("#")) {
+      try {
+        pointer = decodeURIComponent(rawRef.slice(1));
+      } catch {
+        return {
+          ok: false,
+          diagnostic: {
+            code: "UNRESOLVED_REF",
+            side: context.side,
+            method: context.method,
+            path: context.path,
+            location: context.location,
+            ref: rawRef,
+            message: `Invalid percent-encoding in $ref "${rawRef}" at ${context.location} in ${context.side} specification.`,
+          },
+        };
+      }
+    }
+
+    if (!pointer?.startsWith("/")) {
       return {
         ok: false,
         diagnostic: {
@@ -141,7 +155,7 @@ export function resolveLocalRef(
       };
     }
 
-    const target = resolveJsonPointer(root, rawRef);
+    const target = resolveJsonPointer(root, pointer);
     if (target === undefined) {
       return {
         ok: false,
@@ -172,7 +186,6 @@ export function resolveLocalRef(
       };
     }
 
-    nextActiveRefs = new Set(nextActiveRefs);
     nextActiveRefs.add(rawRef);
     current = target;
   }

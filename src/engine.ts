@@ -19,6 +19,7 @@ interface OperationEntry {
   method: string;
   path: string;
   operation: PlainObject;
+  responses?: PlainObject;
 }
 
 interface JsonMediaEntry {
@@ -103,8 +104,25 @@ function isJsonMediaType(mediaType: string): boolean {
   return essence === "application/json" || essence === "text/json" || essence.endsWith("+json");
 }
 
-function isSuccessStatusCode(statusCode: string): boolean {
-  return /^2\d\d$/.test(statusCode) || /^2[xX]{2}$/.test(statusCode);
+function matchSuccessResponses(base: PlainObject, head: PlainObject) {
+  const explicitCodes = [...new Set([...Object.keys(base), ...Object.keys(head)])]
+    .filter((code) => /^2\d\d$/.test(code))
+    .sort(compareStrings);
+  const baseRange = Object.keys(base).find((code) => /^2[xX]{2}$/.test(code));
+  const headRange = Object.keys(head).find((code) => /^2[xX]{2}$/.test(code));
+  const pairs: Array<{ statusCode: string; baseKey: string; headKey: string }> = [];
+
+  for (const statusCode of explicitCodes) {
+    const baseKey = Object.hasOwn(base, statusCode) ? statusCode : baseRange;
+    const headKey = Object.hasOwn(head, statusCode) ? statusCode : headRange;
+    if (baseKey && headKey) {
+      pairs.push({ statusCode, baseKey, headKey });
+    }
+  }
+  if (baseRange && headRange && explicitCodes.length < 100) {
+    pairs.push({ statusCode: "2XX", baseKey: baseRange, headKey: headRange });
+  }
+  return pairs;
 }
 
 function extractRequiredSet(requiredValue: unknown): Set<string> {
@@ -194,6 +212,9 @@ function extractOperations(
   const pathsObj = root.paths as PlainObject;
 
   for (const path of Object.keys(pathsObj)) {
+    if (path.startsWith("x-")) {
+      continue;
+    }
     const rawPathItem = pathsObj[path];
     const resolvedPathItem = resolveLocalRef(root, rawPathItem, {
       side,
@@ -229,10 +250,23 @@ function extractOperations(
         continue;
       }
 
+      const responses = isPlainObject(rawOperation.responses) ? rawOperation.responses : undefined;
+      if (!responses) {
+        diagnostics.push({
+          code: "INVALID_SPEC",
+          side,
+          method,
+          path,
+          location: `${method} ${path} responses`,
+          message: `Expected "responses" object at ${method} ${path} in ${side} specification.`,
+        });
+      }
+
       operations.set(`${method} ${path}`, {
         method,
         path,
         operation: rawOperation,
+        responses,
       });
     }
   }
@@ -377,6 +411,36 @@ type PreparedSchemaPair =
       ok: false;
     };
 
+function requirementApplies(
+  required: Set<string>,
+  properties: PlainObject,
+  propName: string,
+  location: string,
+  excludedKeyword: "readOnly" | "writeOnly",
+  side: "base" | "head",
+  activeRefs: Set<string>,
+  ctx: CompareContext,
+): boolean | undefined {
+  if (!required.has(propName)) {
+    return false;
+  }
+  if (!Object.hasOwn(properties, propName)) {
+    return true;
+  }
+  const resolved = resolveLocalRef(side === "base" ? ctx.baseRoot : ctx.headRoot, properties[propName], {
+    side,
+    method: ctx.method,
+    path: ctx.path,
+    location,
+    activeRefs,
+  });
+  if (!resolved.ok) {
+    ctx.diagnostics.push(resolved.diagnostic);
+    return undefined;
+  }
+  return resolved.value[excludedKeyword] !== true;
+}
+
 function prepareSchemaPair(
   baseRaw: unknown,
   headRaw: unknown,
@@ -482,11 +546,13 @@ function compareRequestSchemas(
   baseActiveObjects: Set<object>,
   headActiveObjects: Set<object>,
   ctx: CompareContext,
+  property = false,
 ): void {
+  const location = `${ctx.method} ${ctx.path} request ${fieldPath}`;
   const prepared = prepareSchemaPair(
     baseRaw,
     headRaw,
-    `${ctx.method} ${ctx.path} request ${fieldPath}`,
+    location,
     baseActiveRefs,
     headActiveRefs,
     baseActiveObjects,
@@ -498,21 +564,35 @@ function compareRequestSchemas(
   }
 
   const { baseSchema, headSchema, nextBaseObjects, nextHeadObjects } = prepared;
+  if (property && (baseSchema.readOnly === true || headSchema.readOnly === true)) {
+    return;
+  }
   checkRequestEnumNarrowing(baseSchema, headSchema, fieldPath, ctx);
 
-  if (isObjectSchema(baseSchema) && isObjectSchema(headSchema)) {
+  if ((isObjectSchema(baseSchema) || isEmptyGenericSchema(baseSchema)) && isObjectSchema(headSchema)) {
     const baseProps = isPlainObject(baseSchema.properties) ? baseSchema.properties : {};
     const headProps = isPlainObject(headSchema.properties) ? headSchema.properties : {};
     const baseRequired = extractRequiredSet(baseSchema.required);
     const headRequired = extractRequiredSet(headSchema.required);
 
     for (const propName of headRequired) {
-      if (!baseRequired.has(propName)) {
+      const childFieldPath = formatFieldPath(fieldPath, propName);
+      const childLocation = `${ctx.method} ${ctx.path} request ${childFieldPath}`;
+      const headRequiresField = requirementApplies(
+        headRequired, headProps, propName, childLocation, "readOnly", "head", prepared.headActiveRefs, ctx,
+      );
+      if (headRequiresField !== true) {
+        continue;
+      }
+      const baseRequiresField = requirementApplies(
+        baseRequired, baseProps, propName, childLocation, "readOnly", "base", prepared.baseActiveRefs, ctx,
+      );
+      if (baseRequiresField === false) {
         ctx.findings.push({
           rule: "REQUEST_FIELD_BECAME_REQUIRED",
           method: ctx.method,
           path: ctx.path,
-          field: formatFieldPath(fieldPath, propName),
+          field: childFieldPath,
           message: `Existing clients can omit ${propName} in the baseline, but the candidate requires it.`,
         });
       }
@@ -529,19 +609,19 @@ function compareRequestSchemas(
           nextBaseObjects,
           nextHeadObjects,
           ctx,
+          true,
         );
       }
     }
   }
 
   if (
-    isArraySchema(baseSchema) &&
+    (isArraySchema(baseSchema) || isEmptyGenericSchema(baseSchema)) &&
     isArraySchema(headSchema) &&
-    baseSchema.items !== undefined &&
     headSchema.items !== undefined
   ) {
     compareRequestSchemas(
-      baseSchema.items,
+      baseSchema.items === undefined ? {} : baseSchema.items,
       headSchema.items,
       `${fieldPath}[*]`,
       prepared.baseActiveRefs,
@@ -563,6 +643,7 @@ function compareResponseSchemas(
   baseActiveObjects: Set<object>,
   headActiveObjects: Set<object>,
   ctx: CompareContext,
+  property = false,
 ): void {
   const prepared = prepareSchemaPair(
     baseRaw,
@@ -579,6 +660,9 @@ function compareResponseSchemas(
   }
 
   const { baseSchema, headSchema, nextBaseObjects, nextHeadObjects } = prepared;
+  if (property && (baseSchema.writeOnly === true || headSchema.writeOnly === true)) {
+    return;
+  }
 
   if (
     isObjectSchema(baseSchema) &&
@@ -591,10 +675,22 @@ function compareResponseSchemas(
 
     for (const propName of baseRequired) {
       const childFieldPath = formatFieldPath(fieldPath, propName);
+      const childLocation = `${ctx.method} ${ctx.path} response ${statusCode} ${childFieldPath}`;
+      const baseRequiresField = requirementApplies(
+        baseRequired, baseProps, propName, childLocation, "writeOnly", "base", prepared.baseActiveRefs, ctx,
+      );
+      if (baseRequiresField !== true) {
+        continue;
+      }
+      const headRequiresField = requirementApplies(
+        headRequired, headProps, propName, childLocation, "writeOnly", "head", prepared.headActiveRefs, ctx,
+      );
+      if (headRequiresField !== false) {
+        continue;
+      }
       const inHeadProps = Object.hasOwn(headProps, propName);
-      const inHeadReq = headRequired.has(propName);
 
-      if (!inHeadProps && (!inHeadReq || Object.hasOwn(baseProps, propName))) {
+      if (!inHeadProps) {
         ctx.findings.push({
           rule: "RESPONSE_REQUIRED_FIELD_REMOVED",
           method: ctx.method,
@@ -603,14 +699,16 @@ function compareResponseSchemas(
           statusCode,
           message: `Existing clients expect ${propName} to be required in the ${statusCode} JSON response, but the candidate removed it.`,
         });
-      } else if (!inHeadReq) {
+      } else {
         ctx.findings.push({
           rule: "RESPONSE_REQUIRED_FIELD_BECAME_OPTIONAL",
           method: ctx.method,
           path: ctx.path,
           field: childFieldPath,
           statusCode,
-          message: `Existing clients expect ${propName} to be required in the ${statusCode} JSON response, but the candidate made it optional.`,
+          message: headRequired.has(propName)
+            ? `Existing clients expect ${propName} to be required in the ${statusCode} JSON response, but the candidate made it write-only.`
+            : `Existing clients expect ${propName} to be required in the ${statusCode} JSON response, but the candidate made it optional.`,
         });
       }
     }
@@ -627,6 +725,7 @@ function compareResponseSchemas(
           nextBaseObjects,
           nextHeadObjects,
           ctx,
+          true,
         );
       }
     }
@@ -634,13 +733,12 @@ function compareResponseSchemas(
 
   if (
     isArraySchema(baseSchema) &&
-    isArraySchema(headSchema) &&
-    baseSchema.items !== undefined &&
-    headSchema.items !== undefined
+    (isArraySchema(headSchema) || isEmptyGenericSchema(headSchema)) &&
+    baseSchema.items !== undefined
   ) {
     compareResponseSchemas(
       baseSchema.items,
-      headSchema.items,
+      headSchema.items === undefined ? {} : headSchema.items,
       statusCode,
       `${fieldPath}[*]`,
       prepared.baseActiveRefs,
@@ -726,7 +824,9 @@ function inspectRequestBody(
   const headIsRequired = headReqBody.required === true;
 
   if (headJsonEntries.length > 0 && headIsRequired) {
-    if (!baseReqBody || baseJsonEntries.length === 0) {
+    const jsonOnly = isPlainObject(headReqBody.content) &&
+      Object.keys(headReqBody.content).every(isJsonMediaType);
+    if (baseJsonEntries.length === 0 && jsonOnly) {
       ctx.findings.push({
         rule: "REQUEST_BODY_BECAME_REQUIRED",
         method: ctx.method,
@@ -741,17 +841,18 @@ function inspectRequestBody(
         method: ctx.method,
         path: ctx.path,
         field: "$",
-        message:
-          "Existing clients can omit the JSON request body in the baseline, but the candidate requires it.",
+        message: `Existing clients can omit the ${jsonOnly ? "JSON " : ""}request body in the baseline, but the candidate requires it.`,
       });
     }
   }
 
   for (const pair of matchJsonMediaPairs(baseJsonEntries, headJsonEntries)) {
-    if (pair.base.mediaObject.schema !== undefined && pair.head.mediaObject.schema !== undefined) {
+    const { schema: baseSchema = {} } = pair.base.mediaObject;
+    const { schema: headSchema } = pair.head.mediaObject;
+    if (headSchema !== undefined) {
       compareRequestSchemas(
-        pair.base.mediaObject.schema,
-        pair.head.mediaObject.schema,
+        baseSchema,
+        headSchema,
         "$",
         baseActiveRefs,
         headActiveRefs,
@@ -764,47 +865,17 @@ function inspectRequestBody(
 }
 
 function inspectResponses(
-  baseOp: PlainObject,
-  headOp: PlainObject,
+  baseResponses: PlainObject | undefined,
+  headResponses: PlainObject | undefined,
   ctx: CompareContext,
 ): void {
-  if (baseOp.responses === undefined || headOp.responses === undefined) {
-    return;
-  }
-  if (!isPlainObject(baseOp.responses)) {
-    ctx.diagnostics.push({
-      code: "INVALID_SPEC",
-      side: "base",
-      method: ctx.method,
-      path: ctx.path,
-      location: `${ctx.method} ${ctx.path} responses`,
-      message: `Expected "responses" object at ${ctx.method} ${ctx.path} in base specification.`,
-    });
-    return;
-  }
-  if (!isPlainObject(headOp.responses)) {
-    ctx.diagnostics.push({
-      code: "INVALID_SPEC",
-      side: "head",
-      method: ctx.method,
-      path: ctx.path,
-      location: `${ctx.method} ${ctx.path} responses`,
-      message: `Expected "responses" object at ${ctx.method} ${ctx.path} in head specification.`,
-    });
+  if (!baseResponses || !headResponses) {
     return;
   }
 
-  const statusCodes = Object.keys(baseOp.responses)
-    .filter(isSuccessStatusCode)
-    .sort(compareStrings);
-
-  for (const statusCode of statusCodes) {
-    if (!Object.hasOwn(headOp.responses, statusCode)) {
-      continue;
-    }
-
+  for (const { statusCode, baseKey, headKey } of matchSuccessResponses(baseResponses, headResponses)) {
     const location = `${ctx.method} ${ctx.path} response ${statusCode}`;
-    const baseResolved = resolveLocalRef(ctx.baseRoot, baseOp.responses[statusCode], {
+    const baseResolved = resolveLocalRef(ctx.baseRoot, baseResponses[baseKey], {
       side: "base",
       method: ctx.method,
       path: ctx.path,
@@ -816,7 +887,7 @@ function inspectResponses(
       continue;
     }
 
-    const headResolved = resolveLocalRef(ctx.headRoot, headOp.responses[statusCode], {
+    const headResolved = resolveLocalRef(ctx.headRoot, headResponses[headKey], {
       side: "head",
       method: ctx.method,
       path: ctx.path,
@@ -850,10 +921,12 @@ function inspectResponses(
     }
 
     for (const pair of matchJsonMediaPairs(baseJsonEntries, headJsonEntries)) {
-      if (pair.base.mediaObject.schema !== undefined && pair.head.mediaObject.schema !== undefined) {
+      const { schema: baseSchema } = pair.base.mediaObject;
+      const { schema: headSchema = {} } = pair.head.mediaObject;
+      if (baseSchema !== undefined) {
         compareResponseSchemas(
-          pair.base.mediaObject.schema,
-          pair.head.mediaObject.schema,
+          baseSchema,
+          headSchema,
           statusCode,
           "$",
           baseResolved.activeRefs,
@@ -921,7 +994,7 @@ export function compareSpecs(baseSource: SpecSource, headSource: SpecSource): Co
     };
 
     inspectRequestBody(baseEntry.operation, headEntry.operation, ctx);
-    inspectResponses(baseEntry.operation, headEntry.operation, ctx);
+    inspectResponses(baseEntry.responses, headEntry.responses, ctx);
   }
 
   const sortedFindings = sortFindings(findings);
