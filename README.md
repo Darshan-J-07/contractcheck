@@ -129,14 +129,16 @@ ContractCheck matches operations by HTTP method and path, and flags six breaking
    - `REQUEST_ENUM_VALUES_REMOVED`: An existing request field's string `enum` dropped one or more allowed values (removed values are listed explicitly). Adding new enum values or removing the `enum` restriction is compatible.
 4. **Lost required fields in successful (`2xx`) JSON responses**
    - `RESPONSE_REQUIRED_FIELD_REMOVED`: A previously required response field was removed from a matching `2xx` JSON response (including nested objects and array items).
-   - `RESPONSE_REQUIRED_FIELD_BECAME_OPTIONAL`: A previously required response field remained present in `properties` but was removed from `required`. Removing an optional response field is compatible.
+   - `RESPONSE_REQUIRED_FIELD_BECAME_OPTIONAL`: A previously required response field is still declared but is no longer required in responses. Removing an optional response field is compatible.
+
+Required-field checks apply OpenAPI's `readOnly` and `writeOnly` rules. Explicit response codes take precedence over `2XX` range entries.
 
 ## Limitations
 
 - **OpenAPI version:** Supports OpenAPI `3.0.x` in YAML or JSON. Swagger `2.0` and OpenAPI `3.1+` are rejected with exit `2` (`UNSUPPORTED_OPENAPI_VERSION`).
 - **References:** Resolves local JSON Pointer references (`#/components/...`) with RFC 6901 `~1`/`~0` escaping. External `$ref` targets (files or URLs), unresolved `$ref`s, and recursive `$ref` / circular YAML alias cycles produce `incomplete` diagnostics (`exit 2`) with exact locations rather than guessing.
 - **Schema composition:** `allOf`, `oneOf`, `anyOf`, and `not` are not flattened; encountering them on an inspected schema marks the comparison `incomplete` (`exit 2`).
-- **Scope:** Checks HTTP operations, JSON request bodies, and `2xx` JSON response objects. Query/path/header/cookie parameters, non-JSON media types, and primitive type changes (other than narrowing/changing a string enum) are out of scope.
+- **Scope:** Checks HTTP operations, JSON request bodies, and matching `2xx` JSON responses. Query/path/header/cookie parameters, non-JSON media types, changes to supported status codes or media types, and primitive type changes (other than narrowing/changing a string enum) are out of scope. ContractCheck checks the structure it needs for comparison. Use an OpenAPI validator for full schema validation.
 
 ## Using ContractCheck in a Pull Request
 
@@ -144,9 +146,9 @@ The repository includes two GitHub Actions workflows, both using minimal read-on
 
 1. **[.github/workflows/ci.yml](.github/workflows/ci.yml)** — Runs `npm ci`, `npm run typecheck`, `npm run build`, `npm test`, and packaged `.tgz` bin smoke tests on `ubuntu-latest` and `windows-latest` across Node `20`, `22`, and `24` on pushes to `main` and pull requests.
 2. **[.github/workflows/contractcheck.yml](.github/workflows/contractcheck.yml)** — Pull-request OpenAPI compatibility gate:
-   - Extracts the baseline spec from `${{ github.event.pull_request.base.sha }}` and the candidate spec from `${{ github.event.pull_request.head.sha }}`.
+   - Extracts the baseline spec from the first parent of GitHub's PR merge commit and the candidate spec from the merge commit. This checks the result of merging even when the PR branch is behind the target branch.
    - Defaults to `examples/base.yaml`; set the `CONTRACTCHECK_SPEC_PATH` repository variable (**Settings → Secrets and variables → Actions → Variables**) to target another OpenAPI file (e.g. `api/openapi.yaml`) without editing the workflow.
-   - Reports the exact commit SHA and file path if the spec is missing at either commit (`exit 2`).
+   - Reports the exact commit SHA and file path if the spec is missing from either snapshot (`exit 2`).
    - Writes the Markdown report to `$GITHUB_STEP_SUMMARY` and preserves the CLI exit code (`0`, `1`, or `2`).
 
 ### Making the PR Check Required for Merging
