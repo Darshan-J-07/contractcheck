@@ -1,0 +1,62 @@
+openapi: 3.0.3
+info:
+  title: Orders API
+  version: 1.1.0
+paths:
+  /orders:
+    post:
+      summary: Create an order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrder"
+      responses:
+        "201":
+          description: Order created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+components:
+  schemas:
+    CreateOrder:
+      type: object
+      additionalProperties: false
+      required:
+        - productId
+        - quantity
+      properties:
+        productId:
+          type: string
+          description: Identifier of the product to order.
+        quantity:
+          type: integer
+          minimum: 1
+          description: Number of units requested.
+        currency:
+          type: string
+          description: Optional ISO 4217 currency code (defaults to USD).
+    Order:
+      type: object
+      additionalProperties: false
+      required:
+        - orderId
+        - productId
+        - quantity
+        - status
+      properties:
+        orderId:
+          type: string
+        productId:
+          type: string
+        quantity:
+          type: integer
+        status:
+          type: string
+          enum:
+            - PENDING
+            - CONFIRMED
+        currency:
+          type: string
